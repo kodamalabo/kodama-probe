@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; media-src blob: mediastream:; img-src data:">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>こだま 音声観測プローブ</title>
+<style>
+  body { font-family: -apple-system, "Hiragino Sans", sans-serif; margin: 16px; max-width: 760px; color: #222; background: #fafaf7; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .note { color: #666; font-size: 13px; margin: 4px 0 12px; }
+  fieldset { border: 1px solid #ccc; border-radius: 6px; margin: 10px 0; padding: 8px 12px; }
+  legend { font-size: 13px; color: #555; }
+  label { display: inline-block; margin: 2px 12px 2px 0; font-size: 14px; }
+  input[type=text] { width: 16em; }
+  input[type=number] { width: 4em; }
+  button { font-size: 16px; padding: 6px 16px; margin-right: 8px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .cell { background: #fff; border: 1px solid #ddd; border-radius: 6px; padding: 6px 10px; }
+  .cell .k { font-size: 12px; color: #777; }
+  .cell .v { font-size: 26px; font-variant-numeric: tabular-nums; }
+  .cell .v.small { font-size: 18px; }
+  canvas { width: 100%; height: 160px; background: #fff; border: 1px solid #ddd; border-radius: 6px; }
+  pre { background: #fff; border: 1px solid #ddd; border-radius: 6px; padding: 8px; font-size: 12px; white-space: pre-wrap; margin: 6px 0; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; background: #fff; }
+  th, td { border: 1px solid #ddd; padding: 3px 6px; text-align: right; }
+  th { background: #f0f0ea; }
+  textarea { width: 100%; height: 6em; font-size: 12px; }
+  #msg { color: #b00; font-size: 13px; min-height: 1.2em; }
+</style>
+</head>
+<body>
+<h1>こだま 音声観測プローブ</h1>
+<div class="note">音は保存も送信もしません(通信はページ側で遮断)。数値は画面と、下の「コピー」の文字だけに出ます。タブは前面のまま使ってください。</div>
+
+<fieldset>
+  <legend>条件</legend>
+  <label>条件の名前 <input type="text" id="cond" placeholder="例: iMac イヤーパッド"></label>
+  <label>入力機器 <select id="dev"><option value="">(既定)</option></select></label><br>
+  <label><input type="checkbox" id="ec"> エコー除去</label>
+  <label><input type="checkbox" id="ns"> ノイズ抑制</label>
+  <label><input type="checkbox" id="agc"> 自動ゲイン</label>
+  <span class="note">(チェックなし=オフを要求。機器やブラウザによっては効かないので、下の「実際の設定」を見ます)</span><br>
+  <label>発話の終わりとする無音 <input type="number" id="endsil" value="1.5" min="0.3" max="5" step="0.1"> 秒</label>
+</fieldset>
+
+<button id="go">開始</button><span id="msg"></span>
+
+<div class="grid" style="margin-top:10px">
+  <div class="cell"><div class="k">F0(声の高さ)</div><div class="v" id="f0">—</div></div>
+  <div class="cell"><div class="k">F0の確からしさ</div><div class="v" id="conf">—</div></div>
+  <div class="cell"><div class="k">相対音量</div><div class="v" id="db">—</div></div>
+  <div class="cell"><div class="k">状態</div><div class="v small" id="state">停止中</div></div>
+  <div class="cell"><div class="k">発話時間</div><div class="v" id="spk">—</div></div>
+  <div class="cell"><div class="k">無音時間</div><div class="v" id="sil">—</div></div>
+</div>
+
+<p class="note">直近10秒(点=F0、線=音量、横の破線=発話とみなす音量の境目)</p>
+<canvas id="cv" width="760" height="160"></canvas>
+
+<fieldset>
+  <legend>入力経路(実際に取れた設定)</legend>
+  <pre id="info">(開始すると表示)</pre>
+  <div class="note">経路のイベント(切断・ミュートなど)</div>
+  <pre id="evlog">(なし)</pre>
+</fieldset>
+
+<fieldset>
+  <legend>発話ごとの記録</legend>
+  <table>
+    <thead><tr><th>#</th><th>長さ(秒)</th><th>F0中央(Hz)</th><th>F0が取れた割合</th><th>平均音量(dBFS)</th><th>中の間(回/平均秒)</th><th>直前の無音(秒)</th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <p><button id="copy">コピー</button><button id="clear">記録を消す</button></p>
+  <textarea id="out" readonly placeholder="コピーした文字がここにも出ます"></textarea>
+</fieldset>
+
+<script id="dsp">
+// ---- 解析(画面に依存しない部分。node でも試験できる) ----
+const PROBE = {
+  FMIN: 70, FMAX: 400,       // F0を探す範囲(Hz)。成人の声を想定
+  YIN_MAX: 0.25,             // これ以下の谷だけ採用。大きいほど緩い(未検証の仮値)
+  FRAME_MS: 25,              // 測る間隔
+  MIN_ON_SEC: 0.10,          // これ以上続いたら発話の始まり
+  INNER_PAUSE_SEC: 0.15,     // 発話の中で、これ以上の無音を「間」と数える
+  GATE_MARGIN_DB: 12,        // 背景の音量(下位20%)にこれを足したものが境目
+  GATE_MIN_DB: -55           // 境目の下限
+};
+
+function rmsDb(buf) {
+  let s = 0;
+  for (let i = 0; i < buf.length; i++) s += buf[i] * buf[i];
+  const r = Math.sqrt(s / buf.length);
+  return r > 0 ? 20 * Math.log10(r) : -120;
+}
+
+// YIN法。取れないときは f0 = null(無理に数値を出さない)
+function yin(buf, sr, P) {
+  const N = buf.length;
+  const minTau = Math.max(2, Math.floor(sr / P.FMAX));
+  const maxTau = Math.min(Math.floor(sr / P.FMIN), N >> 1);
+  const W = N - maxTau;
+  const cm = new Float32Array(maxTau + 2);
+  cm[0] = 1;
+  let run = 0, best = 1;
+  for (let tau = 1; tau <= maxTau; tau++) {
+    let d = 0;
+    for (let j = 0; j < W; j++) { const x = buf[j] - buf[j + tau]; d += x * x; }
+    run += d;
+    cm[tau] = run > 0 ? d * tau / run : 1;
+    if (tau >= minTau && cm[tau] < best) best = cm[tau];
+  }
+  let tau = -1;
+  for (let t = minTau; t < maxTau; t++) {
+    if (cm[t] < P.YIN_MAX) {
+      while (t + 1 < maxTau && cm[t + 1] < cm[t]) t++;
+      tau = t; break;
+    }
+  }
+  if (tau < 0) return { f0: null, conf: Math.max(0, 1 - best) };
+  const a = cm[tau - 1], b = cm[tau], c = cm[tau + 1];
+  const den = a - 2 * b + c;
+  const t2 = den !== 0 ? tau + 0.5 * (a - c) / den : tau;
+  const f0 = sr / t2;
+  if (!(f0 >= P.FMIN && f0 <= P.FMAX)) return { f0: null, conf: Math.max(0, 1 - best) };
+  return { f0: f0, conf: Math.max(0, 1 - b) };
+}
+
+function median(a) {
+  if (!a.length) return null;
+  const s = a.slice().sort((x, y) => x - y), m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+}
+function percentile(a, p) {
+  const s = a.slice().sort((x, y) => x - y);
+  return s[Math.min(s.length - 1, Math.floor(p * s.length))];
+}
+
+// 発話と無音の区切り。t は秒、db は相対音量、f0 は Hz か null
+function makeTracker(P, endSilenceSec) {
+  const st = {
+    t0: null, buf: [], floor: -70, thr: P.GATE_MIN_DB, cnt: 0,
+    inSpeech: false, runStart: null, aboveRun: 0, lastVoiceT: null, prevEndT: null, utt: null, n: 0, endSil: endSilenceSec
+  };
+  function push(t, db, f0) {
+    if (st.t0 === null) { st.t0 = t; st.prevEndT = t; st.lastVoiceT = t; }
+    // 背景音の見積もりは、話していないときだけ更新する(話している間は固定。声を背景と取り違えない)
+    if (!st.inSpeech) {
+      st.buf.push(db); if (st.buf.length > 200) st.buf.shift();
+      if (++st.cnt % 20 === 0 && st.buf.length >= 40) st.floor = percentile(st.buf, 0.2);
+    }
+    st.thr = Math.max(st.floor + P.GATE_MARGIN_DB, P.GATE_MIN_DB);
+    const above = db > st.thr;
+    let ev = null;
+    if (above) {
+      if (st.aboveRun === 0) st.runStart = t;
+      st.aboveRun = Math.max(t - st.runStart, 1e-9);
+      st.lastVoiceT = t;
+      if (!st.inSpeech && st.aboveRun >= P.MIN_ON_SEC) {
+        st.inSpeech = true;
+        st.utt = { start: st.runStart, gapBefore: st.runStart - st.prevEndT, above: 0, f0: [], dbs: [], pauses: [], pauseStart: null };
+      }
+    } else {
+      st.aboveRun = 0;
+    }
+    if (st.inSpeech) {
+      const u = st.utt;
+      if (above) {
+        u.above++; u.dbs.push(db); if (f0 != null) u.f0.push(f0);
+        if (u.pauseStart !== null) {
+          const len = t - u.pauseStart;
+          if (len >= P.INNER_PAUSE_SEC) u.pauses.push(len);
+          u.pauseStart = null;
+        }
+      } else if (u.pauseStart === null) {
+        u.pauseStart = t;
+      }
+      if (!above && t - st.lastVoiceT >= st.endSil) {
+        st.n++;
+        const mean = u.dbs.length ? u.dbs.reduce((x, y) => x + y, 0) / u.dbs.length : null;
+        ev = {
+          n: st.n, dur: st.lastVoiceT - u.start, f0med: median(u.f0),
+          voiced: u.above ? u.f0.length / u.above : 0, meanDb: mean,
+          pauseN: u.pauses.length,
+          pauseMean: u.pauses.length ? u.pauses.reduce((x, y) => x + y, 0) / u.pauses.length : 0,
+          gapBefore: u.gapBefore
+        };
+        st.prevEndT = st.lastVoiceT; st.inSpeech = false; st.utt = null;
+      }
+    }
+    return ev;
+  }
+  function view(t) {
+    return {
+      inSpeech: st.inSpeech, thr: st.thr, floor: st.floor,
+      speak: st.inSpeech ? t - st.utt.start : 0,
+      silent: (st.t0 === null || st.aboveRun > 0) ? 0 : t - st.lastVoiceT
+    };
+  }
+  return { push, view, setEndSilence: (x) => { st.endSil = x; } };
+}
+</script>
+
+<script id="app">
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const P = PROBE;
+  let ctx = null, stream = null, analyser = null, timer = null, tracker = null, buf = null;
+  let trace = [];            // {t, f0, db}
+  let events = [];           // 経路のイベント
+  let utts = [];
+  let info = '';
+  const fmt = (x, d) => (x == null || !isFinite(x)) ? '—' : x.toFixed(d);
+
+  function say(m) { $('msg').textContent = m || ''; }
+  function nowSec() { return performance.now() / 1000; }
+
+  async function listDevices(currentId) {
+    try {
+      const ds = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput');
+      const sel = $('dev'); sel.innerHTML = '';
+      const o0 = document.createElement('option'); o0.value = ''; o0.textContent = '(既定)'; sel.appendChild(o0);
+      ds.forEach(d => { const o = document.createElement('option'); o.value = d.deviceId; o.textContent = d.label || d.deviceId.slice(0, 8); sel.appendChild(o); });
+      if (currentId) sel.value = currentId;
+    } catch (e) { /* 一覧が取れなくても続ける */ }
+  }
+
+  function logEvent(msg) {
+    events.push((nowSec() - startedAt).toFixed(1) + '秒: ' + msg);
+    $('evlog').textContent = events.join('\n');
+  }
+
+  let startedAt = 0;
+  async function start() {
+    say('');
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { say('このブラウザではマイクを取れません(localhostかHTTPSで開いていますか)'); return; }
+    const c = {
+      echoCancellation: $('ec').checked, noiseSuppression: $('ns').checked, autoGainControl: $('agc').checked, channelCount: 1
+    };
+    if ($('dev').value) c.deviceId = { exact: $('dev').value };
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: c });
+    } catch (e) { say('マイクを取れませんでした: ' + (e.name || e)); return; }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    ctx = new AC();
+    if (ctx.state === 'suspended') { try { await ctx.resume(); } catch (e) {} }
+    const src = ctx.createMediaStreamSource(stream);
+    analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048;
+    src.connect(analyser);               // スピーカーへは出さない
+    buf = new Float32Array(analyser.fftSize);
+    const tr = stream.getAudioTracks()[0];
+    const s = tr.getSettings ? tr.getSettings() : {};
+    await listDevices(s.deviceId);
+    info = [
+      '機器名: ' + (tr.label || '(不明)'),
+      'AudioContextの標本化周波数: ' + ctx.sampleRate + ' Hz',
+      '機器側の標本化周波数: ' + (s.sampleRate != null ? s.sampleRate + ' Hz' : '(取得できず)'),
+      'チャンネル数: ' + (s.channelCount != null ? s.channelCount : '(取得できず)'),
+      'エコー除去: ' + (s.echoCancellation != null ? s.echoCancellation : '(取得できず)') + ' / 要求 ' + c.echoCancellation,
+      'ノイズ抑制: ' + (s.noiseSuppression != null ? s.noiseSuppression : '(取得できず)') + ' / 要求 ' + c.noiseSuppression,
+      '自動ゲイン: ' + (s.autoGainControl != null ? s.autoGainControl : '(取得できず)') + ' / 要求 ' + c.autoGainControl,
+      '遅延(機器): ' + (s.latency != null ? s.latency + ' 秒' : '(取得できず)')
+    ].join('\n');
+    $('info').textContent = info;
+    const head = '条件: ' + ($('cond').value || '(未記入)') + ' / 機器: ' + (tr.label || '(不明)') + ' / エコー除去=' + c.echoCancellation + ' ノイズ抑制=' + c.noiseSuppression + ' 自動ゲイン=' + c.autoGainControl;
+    utts.push({ sep: head }); addSep(head);
+    startedAt = nowSec();
+    events = []; $('evlog').textContent = '(なし)';
+    tr.addEventListener('ended', () => { logEvent('入力が止まりました(イヤホンが外れた、など)'); say('入力が止まりました'); });
+    tr.addEventListener('mute', () => logEvent('入力がミュートされました'));
+    tr.addEventListener('unmute', () => logEvent('入力が戻りました'));
+    tracker = makeTracker(P, parseFloat($('endsil').value) || 1.5);
+    trace = [];
+    timer = setInterval(frame, P.FRAME_MS);
+    $('go').textContent = '停止';
+  }
+
+  function stop() {
+    if (timer) clearInterval(timer); timer = null;
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    stream = null;
+    if (ctx) { try { ctx.close(); } catch (e) {} } ctx = null;
+    $('go').textContent = '開始'; $('state').textContent = '停止中';
+  }
+
+  function frame() {
+    if (!analyser) return;
+    const t = nowSec();
+    analyser.getFloatTimeDomainData(buf);
+    const db = rmsDb(buf);
+    let f0 = null, conf = null, tried = false;
+    if (db > -65) { tried = true; const r = yin(buf, ctx.sampleRate, P); f0 = r.f0; conf = r.conf; }
+    const ev = tracker.push(t, db, f0);
+    const v = tracker.view(t);
+    trace.push({ t: t, f0: f0, db: db, thr: v.thr }); while (trace.length && t - trace[0].t > 10) trace.shift();
+    $('db').textContent = fmt(db, 1) + ' dBFS';
+    $('f0').textContent = f0 != null ? fmt(f0, 0) + ' Hz' : (tried && db > v.thr ? '欠測' : '—');
+    $('conf').textContent = conf != null ? fmt(conf, 2) : '—';
+    $('state').textContent = v.inSpeech ? '発話中' : '無音';
+    $('spk').textContent = v.inSpeech ? fmt(v.speak, 1) + ' 秒' : '—';
+    $('sil').textContent = v.inSpeech ? '—' : fmt(v.silent, 1) + ' 秒';
+    if (ev) { utts.push(ev); addRow(ev); }
+    draw();
+  }
+
+  function addSep(text) {
+    const tr = document.createElement('tr'), td = document.createElement('td');
+    td.colSpan = 7; td.style.textAlign = 'left'; td.style.background = '#f0f0ea'; td.textContent = '▼ ' + text;
+    tr.appendChild(td); $('rows').appendChild(tr);
+  }
+
+  function addRow(e) {
+    const tr = document.createElement('tr');
+    const cells = [e.n, fmt(e.dur, 1), e.f0med != null ? fmt(e.f0med, 0) : '欠測', Math.round(e.voiced * 100) + '%', fmt(e.meanDb, 1),
+      e.pauseN + ' / ' + (e.pauseN ? fmt(e.pauseMean, 2) : '—'), fmt(e.gapBefore, 1)];
+    cells.forEach(x => { const td = document.createElement('td'); td.textContent = x; tr.appendChild(td); });
+    $('rows').appendChild(tr);
+  }
+
+  function draw() {
+    const cv = $('cv'), g = cv.getContext('2d'), W = cv.width, H = cv.height;
+    g.clearRect(0, 0, W, H);
+    if (!trace.length) return;
+    const t1 = trace[trace.length - 1].t, X = (t) => W - (t1 - t) / 10 * W;
+    const Ydb = (d) => H - Math.max(0, Math.min(1, (d + 90) / 90)) * H;
+    const Yf = (f) => H - Math.max(0, Math.min(1, (f - P.FMIN) / (P.FMAX - P.FMIN))) * H;
+    g.strokeStyle = '#999'; g.setLineDash([4, 4]); g.beginPath();
+    const thr = trace[trace.length - 1].thr; g.moveTo(0, Ydb(thr)); g.lineTo(W, Ydb(thr)); g.stroke(); g.setLineDash([]);
+    g.strokeStyle = '#2a6'; g.beginPath();
+    trace.forEach((p, i) => { const x = X(p.t), y = Ydb(p.db); i ? g.lineTo(x, y) : g.moveTo(x, y); }); g.stroke();
+    g.fillStyle = '#c33';
+    trace.forEach(p => { if (p.f0 != null) { g.beginPath(); g.arc(X(p.t), Yf(p.f0), 2, 0, 6.3); g.fill(); } });
+  }
+
+  function report() {
+    const L = [];
+    L.push('条件: ' + ($('cond').value || '(未記入)'));
+    L.push(info || '(経路情報なし)');
+    L.push('発話の終わりとする無音: ' + $('endsil').value + ' 秒');
+    if (events.length) L.push('経路のイベント:\n' + events.join('\n'));
+    utts.forEach(e => e.sep ? L.push('\n▼ ' + e.sep) : L.push('発話' + e.n + ': ' + fmt(e.dur, 1) + '秒 / F0中央 ' + (e.f0med != null ? fmt(e.f0med, 0) + 'Hz' : '欠測') +
+      ' / F0が取れた割合 ' + Math.round(e.voiced * 100) + '% / 平均 ' + fmt(e.meanDb, 1) + 'dBFS / 中の間 ' + e.pauseN + '回(平均' + (e.pauseN ? fmt(e.pauseMean, 2) : '—') + '秒) / 直前の無音 ' + fmt(e.gapBefore, 1) + '秒'));
+    return L.join('\n');
+  }
+
+  $('go').addEventListener('click', () => { stream ? stop() : start(); });
+  async function restartIfRunning() { if (stream) { stop(); await start(); } }
+  ['ec', 'ns', 'agc', 'dev'].forEach(id => $(id).addEventListener('change', restartIfRunning));
+  $('endsil').addEventListener('change', () => { if (tracker) tracker.setEndSilence(parseFloat($('endsil').value) || 1.5); });
+  $('copy').addEventListener('click', async () => {
+    const s = report(); $('out').value = s;
+    try { await navigator.clipboard.writeText(s); say('コピーしました'); }
+    catch (e) { $('out').select(); say('自動コピーできません。下の文字を選んでコピーしてください'); }
+  });
+  $('clear').addEventListener('click', () => { utts = []; $('rows').innerHTML = ''; $('out').value = ''; });
+})();
+</script>
+</body>
+</html>

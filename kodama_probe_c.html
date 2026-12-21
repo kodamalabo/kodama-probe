@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'none'; media-src blob: mediastream:; img-src data:">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>こだま 関門C 予備試験(マイク+文字認識)</title>
+<style>
+  body { font-family: -apple-system, "Hiragino Sans", sans-serif; margin: 16px; max-width: 760px; color: #222; background: #fafaf7; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .note { color: #666; font-size: 13px; margin: 4px 0 12px; }
+  fieldset { border: 1px solid #ccc; border-radius: 6px; margin: 10px 0; padding: 8px 12px; }
+  legend { font-size: 13px; color: #555; }
+  label { display: inline-block; margin: 2px 12px 2px 0; font-size: 14px; }
+  input[type=text] { width: 16em; }
+  button { font-size: 16px; padding: 6px 16px; margin-right: 8px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .cell { background: #fff; border: 1px solid #ddd; border-radius: 6px; padding: 6px 10px; }
+  .cell .k { font-size: 12px; color: #777; }
+  .cell .v { font-size: 22px; font-variant-numeric: tabular-nums; }
+  .cell .v.small { font-size: 16px; }
+  pre { background: #fff; border: 1px solid #ddd; border-radius: 6px; padding: 8px; font-size: 12px; white-space: pre-wrap; max-height: 260px; overflow: auto; }
+  #text { background: #fff; border: 1px solid #ddd; border-radius: 6px; padding: 8px; min-height: 3em; font-size: 16px; }
+  textarea { width: 100%; height: 120px; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>こだま 関門C 予備試験(マイク+文字認識)</h1>
+<div class="note">音の保存はしません。通信はこのページからは出しません(ただし文字認識はブラウザが行うので、その処理はブラウザ任せです)。話すのは模擬の話だけにしてください。</div>
+
+<fieldset>
+  <legend>条件</legend>
+  <label>条件の名前 <input type="text" id="cond" placeholder="例: iMac 内蔵マイク"></label>
+  <label>入力機器 <select id="dev"><option value="">(既定)</option></select></label><br>
+  <label><input type="radio" name="order" value="mic" checked> 先にマイク→文字認識</label>
+  <label><input type="radio" name="order" value="rec"> 先に文字認識→マイク</label>
+</fieldset>
+
+<button id="go">開始</button><button id="stop" disabled>停止</button><span id="msg"></span>
+
+<div class="grid" style="margin-top:10px">
+  <div class="cell"><div class="k">経過</div><div class="v" id="el">—</div></div>
+  <div class="cell"><div class="k">相対音量(dBFS)</div><div class="v" id="db">—</div></div>
+  <div class="cell"><div class="k">マイクの状態</div><div class="v small" id="trk">停止中</div></div>
+  <div class="cell"><div class="k">文字認識の状態</div><div class="v small" id="rst">停止中</div></div>
+  <div class="cell"><div class="k">認識が終わった回数</div><div class="v" id="ends">0</div></div>
+  <div class="cell"><div class="k">確定した文の数</div><div class="v" id="finals">0</div></div>
+</div>
+
+<p class="note">認識された文字(途中の分も出ます)</p>
+<div id="text">—</div>
+
+<fieldset>
+  <legend>出来事の記録</legend>
+  <pre id="evlog">(開始すると表示)</pre>
+  <p><button id="copy">コピー</button><button id="clear">記録を消す</button></p>
+  <textarea id="out" readonly placeholder="コピーした文字がここにも出ます"></textarea>
+</fieldset>
+
+<script>
+(function () {
+  const $ = id => document.getElementById(id);
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let stream = null, ctx = null, analyser = null, buf = null, rec = null, timer = null;
+  let t0 = 0, running = false, recWanted = false;
+  let events = [], endCount = 0, finalCount = 0, lastDb = -120, maxDbWin = -120, snapN = 0;
+
+  function ts() { return ((performance.now() - t0) / 1000).toFixed(1) + '秒'; }
+  function log(m) {
+    events.push(ts() + ': ' + m);
+    $('evlog').textContent = events.join('\n');
+    $('evlog').scrollTop = $('evlog').scrollHeight;
+  }
+  function say(m) { $('msg').textContent = m || ''; }
+
+  async function listDevices(currentId) {
+    try {
+      const ds = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'audioinput');
+      const sel = $('dev'); sel.innerHTML = '';
+      const o0 = document.createElement('option'); o0.value = ''; o0.textContent = '(既定)'; sel.appendChild(o0);
+      ds.forEach(d => { const o = document.createElement('option'); o.value = d.deviceId; o.textContent = d.label || d.deviceId.slice(0, 8); sel.appendChild(o); });
+      if (currentId) sel.value = currentId;
+    } catch (e) {}
+  }
+
+  async function startMic() {
+    const c = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+    const id = $('dev').value;
+    if (id) c.deviceId = { exact: id };
+    try { stream = await navigator.mediaDevices.getUserMedia({ audio: c }); }
+    catch (e) { log('マイク取得失敗: ' + (e.name || e)); say('マイクを取れませんでした: ' + (e.name || e)); return false; }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    ctx = new AC();
+    if (ctx.state === 'suspended') { try { await ctx.resume(); } catch (e) {} }
+    const src = ctx.createMediaStreamSource(stream);
+    analyser = ctx.createAnalyser(); analyser.fftSize = 2048;
+    src.connect(analyser);
+    buf = new Float32Array(analyser.fftSize);
+    const tr = stream.getAudioTracks()[0];
+    const s = tr.getSettings ? tr.getSettings() : {};
+    log('マイク取得 機器=' + (tr.label || '不明') + ' 標本化=' + ctx.sampleRate + 'Hz');
+    tr.onmute = () => log('マイクが mute になった');
+    tr.onunmute = () => log('マイクの mute が解けた');
+    tr.onended = () => log('マイクの経路が終了した');
+    await listDevices(s.deviceId);
+    return true;
+  }
+
+  function startRec() {
+    if (!SR) { log('このブラウザには音声認識がありません'); return false; }
+    rec = new SR();
+    rec.lang = 'ja-JP';
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.onstart = () => { log('認識: start'); $('rst').textContent = '動作中'; };
+    rec.onaudiostart = () => log('認識: audiostart');
+    rec.onsoundstart = () => log('認識: soundstart');
+    rec.onspeechstart = () => log('認識: speechstart');
+    rec.onspeechend = () => log('認識: speechend');
+    rec.onsoundend = () => log('認識: soundend');
+    rec.onaudioend = () => log('認識: audioend');
+    rec.onerror = e => { log('認識: error ' + e.error + (e.message ? ' ' + e.message : '')); $('rst').textContent = 'エラー ' + e.error; };
+    rec.onnomatch = () => log('認識: nomatch');
+    rec.onresult = e => {
+      let s = '';
+      for (let i = 0; i < e.results.length; i++) {
+        s += e.results[i][0].transcript;
+        if (e.results[i].isFinal && i >= e.resultIndex) { finalCount++; log('確定: ' + e.results[i][0].transcript); }
+      }
+      $('text').textContent = s || '—';
+      $('finals').textContent = finalCount;
+    };
+    rec.onend = () => {
+      endCount++; $('ends').textContent = endCount;
+      log('認識: end(' + (recWanted ? '自動で再開を試みる' : '止めた') + ')');
+      $('rst').textContent = recWanted ? '再開待ち' : '停止中';
+      if (recWanted) { setTimeout(() => { if (recWanted) { try { rec.start(); log('認識: 再開'); } catch (e) { log('再開失敗: ' + e.name); } } }, 300); }
+    };
+    recWanted = true;
+    try { rec.start(); } catch (e) { log('認識を開始できません: ' + e.name); return false; }
+    return true;
+  }
+
+  function tick() {
+    if (!running) return;
+    let db = -120;
+    if (analyser) {
+      analyser.getFloatTimeDomainData(buf);
+      let s = 0; for (let i = 0; i < buf.length; i++) s += buf[i] * buf[i];
+      const r = Math.sqrt(s / buf.length);
+      db = r > 0 ? 20 * Math.log10(r) : -120;
+    }
+    lastDb = db; if (db > maxDbWin) maxDbWin = db;
+    $('db').textContent = db.toFixed(0);
+    $('el').textContent = ((performance.now() - t0) / 1000).toFixed(0) + '秒';
+    if (stream) {
+      const tr = stream.getAudioTracks()[0];
+      $('trk').textContent = tr.readyState + (tr.muted ? ' / mute' : '');
+    }
+    snapN++;
+    if (snapN % 100 === 0) { // 約5秒ごと
+      log('定点: 直近5秒の最大音量=' + maxDbWin.toFixed(0) + 'dBFS マイク=' + (stream ? stream.getAudioTracks()[0].readyState : '-') + ' 認識の終了回数=' + endCount);
+      maxDbWin = -120;
+    }
+  }
+
+  async function go() {
+    if (running) return;
+    events = []; endCount = 0; finalCount = 0; snapN = 0; maxDbWin = -120;
+    $('ends').textContent = '0'; $('finals').textContent = '0'; $('text').textContent = '—';
+    t0 = performance.now();
+    log('開始 条件=' + ($('cond').value || '(名前なし)') + ' 順序=' + document.querySelector('input[name=order]:checked').value + ' UA=' + navigator.userAgent);
+    const order = document.querySelector('input[name=order]:checked').value;
+    let ok = true;
+    if (order === 'mic') { ok = await startMic(); if (ok) startRec(); }
+    else { startRec(); await new Promise(r => setTimeout(r, 800)); ok = await startMic(); }
+    if (!ok) { stop(); return; }
+    running = true; $('go').disabled = true; $('stop').disabled = false; say('');
+    timer = setInterval(tick, 50);
+  }
+
+  function stop() {
+    recWanted = false;
+    try { if (rec) rec.stop(); } catch (e) {}
+    if (timer) { clearInterval(timer); timer = null; }
+    if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+    if (ctx) { try { ctx.close(); } catch (e) {} ctx = null; }
+    if (running) log('停止');
+    running = false; $('go').disabled = false; $('stop').disabled = true;
+  }
+
+  $('go').addEventListener('click', go);
+  $('stop').addEventListener('click', stop);
+  $('clear').addEventListener('click', () => { events = []; $('evlog').textContent = '(なし)'; $('out').value = ''; });
+  $('copy').addEventListener('click', async () => {
+    const txt = '条件: ' + ($('cond').value || '(名前なし)') + '\n' + events.join('\n');
+    $('out').value = txt;
+    try { await navigator.clipboard.writeText(txt); say('コピーしました'); }
+    catch (e) { $('out').select(); say('自動コピーできません。下の文字を選んでコピーしてください'); }
+  });
+  if (!SR) say('このブラウザには音声認識(SpeechRecognition)がありません');
+})();
+</script>
+</body>
+</html>
