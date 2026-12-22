@@ -81,9 +81,9 @@ const PROBE = {
   FMIN: 70, FMAX: 400,
   YIN_MAX: 0.25,
   FRAME_MS: 25,
-  GATE_MARGIN_DB: 12,
-  GATE_MIN_DB: -55,
-  TRY_MIN_DB: -65
+  GATE_MARGIN_DB: 8,         // 背景(下位20%)にこれを足したものが境目(未検証の仮値。実測の声は-48〜-65、静けさは-72〜-77だった)
+  GATE_MIN_DB: -70,
+  TRY_MIN_DB: -90            // 静けさでもYINを試す(F0を誤って出さないかを見るため)
 };
 function rmsDb(buf) {
   let s = 0;
@@ -151,7 +151,7 @@ function percentile(a, p) {
   };
   let stream = null, ctx = null, analyser = null, buf = null, rec = null, timer = null, tr = null;
   let t0 = 0, running = false, recWanted = false;
-  let events = [], endCount = 0, finalCount = 0, lastText = '';
+  let events = [], endCount = 0, finalCount = 0, lastText = '', pending = '';
   let win = null, dbHist = [], lastSrNote = '';
 
   function now() { return (performance.now() - t0) / 1000; }
@@ -234,8 +234,8 @@ function percentile(a, p) {
         if (e.results[i].isFinal && i >= e.resultIndex) { finalCount++; fin.push(e.results[i][0].transcript); }
       }
       $('text').textContent = s || '—';
-      if (fin.length) fin.forEach(t => log('確定: ' + t));
-      else if (s !== lastText) log('途中: ' + s);
+      if (fin.length) { fin.forEach(t => log('確定: ' + t)); pending = ''; }
+      else if (s !== lastText) { log('途中: …' + s.slice(-12) + '(全' + s.length + '字)'); pending = s; }
       lastText = s;
     };
     rec.onend = () => {
@@ -301,7 +301,7 @@ function percentile(a, p) {
 
   async function go() {
     if (running) return;
-    events = []; endCount = 0; finalCount = 0; lastText = ''; dbHist = [];
+    events = []; endCount = 0; finalCount = 0; lastText = ''; pending = ''; dbHist = [];
     $('text').textContent = '—';
     t0 = performance.now();
     log('開始 条件=' + ($('cond').value || '(名前なし)') + ' 文字認識=' + ($('userec').checked ? 'あり' : 'なし') + ' UA=' + navigator.userAgent);
@@ -319,7 +319,7 @@ function percentile(a, p) {
     if (timer) { clearInterval(timer); timer = null; }
     if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
     if (ctx) { try { ctx.close(); } catch (e) {} ctx = null; }
-    if (running) log('停止');
+    if (running) { log('停止'); if (pending) log('停止の時点で確定していなかった文字: ' + pending.slice(-80)); }
     running = false; analyser = null; $('go').disabled = false; $('stop').disabled = true; $('st').textContent = '停止中';
   }
 
