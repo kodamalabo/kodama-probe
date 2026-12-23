@@ -51,6 +51,12 @@
     <option value="B-6">B-6 「あー」と数秒のばす</option>
     <option value="B-7">B-7 息だけ・ささやき声</option>
     <option value="B-8">B-8 短文→間→再び短文</option>
+    <option value="B-9">B-9 同じ場所で60秒黙る</option>
+    <option value="B-10">B-10 短文→10秒黙る(3回くり返す)</option>
+    <option value="B-11">B-11 別の静かな場所で60秒黙る</option>
+    <option value="B-12a">B-12 息だけ(5秒)</option>
+    <option value="B-12b">B-12 ささやき声(声帯を震わせない)</option>
+    <option value="B-12c">B-12 ごく小さな有声音(小さな「あー」)</option>
   </select></label>
   <button id="mark">この区間を始める</button>
   <div id="hint">—</div>
@@ -113,13 +119,13 @@ function yin(buf, sr, P) {
       tau = t; break;
     }
   }
-  if (tau < 0) return { f0: null, dip: best };
+  if (tau < 0) return { f0: null, dip: best, adopted: null };
   const a = cm[tau - 1], b = cm[tau], c = cm[tau + 1];
   const den = a - 2 * b + c;
   const t2 = den !== 0 ? tau + 0.5 * (a - c) / den : tau;
   const f0 = sr / t2;
-  if (!(f0 >= P.FMIN && f0 <= P.FMAX)) return { f0: null, dip: best };
-  return { f0: f0, dip: b };
+  if (!(f0 >= P.FMIN && f0 <= P.FMAX)) return { f0: null, dip: best, adopted: null };
+  return { f0: f0, dip: best, adopted: b };   // dip=探索全体の谷最小 / adopted=F0として採用した谷の値
 }
 function median(a) {
   if (!a.length) return null;
@@ -147,7 +153,13 @@ function percentile(a, p) {
     'B-5l': '同じ高さを意識して、大きめの声で同じ文を話します。',
     'B-6': '「あー」と、同じ高さで3〜5秒のばします。',
     'B-7': '息だけ、またはささやき声で、短い文を話します。',
-    'B-8': '短い文を話す→3秒ほど間を置く→もう一度話す。'
+    'B-8': '短い文を話す→3秒ほど間を置く→もう一度話す。',
+    'B-9': '何も話さず、動かず、60秒待ちます(同じ場所で)。',
+    'B-10': '短い文を1回話して、そのあと10秒、黙ります。これを3回くり返します(区間は1回押せば足ります)。',
+    'B-11': '別の静かな場所に移って、何も話さず60秒待ちます。',
+    'B-12a': '声を出さずに、息だけを「はー」と5秒ほど吐きます。',
+    'B-12b': '喉に指を当てて、震えないのを確かめながら、ささやき声で短い文を話します。',
+    'B-12c': 'できるだけ小さな声で、「あー」を3秒ほど出します(喉は震えます)。'
   };
   let stream = null, ctx = null, analyser = null, buf = null, rec = null, timer = null, tr = null;
   let t0 = 0, running = false, recWanted = false;
@@ -209,6 +221,9 @@ function percentile(a, p) {
     lastSrNote = n.text;
     const wms = (analyser.fftSize / ctx.sampleRate * 1000).toFixed(1);
     log('マイク取得 機器=' + (tr.label || '不明') + ' ' + n.text + ' 解析窓=' + analyser.fftSize + 'サンプル(' + wms + 'ms) 状態=' + pathText());
+    const gs = tr.getSettings ? tr.getSettings() : {};
+    const q = v => (v === undefined ? '未取得' : v);
+    log('入力設定 自動ゲイン=' + q(gs.autoGainControl) + ' ノイズ抑制=' + q(gs.noiseSuppression) + ' エコー除去=' + q(gs.echoCancellation) + ' sampleRate=' + q(gs.sampleRate) + ' (要求は3つとも無効)');
     tr.onmute = () => log('トラック mute');
     tr.onunmute = () => log('トラック unmute');
     tr.onended = () => log('トラック ended');
@@ -249,7 +264,7 @@ function percentile(a, p) {
     return true;
   }
 
-  function newWin() { return { t: now(), n: 0, maxDb: -120, allZero: true, tried: 0, f0s: [], dipMin: 1 }; }
+  function newWin() { return { t: now(), n: 0, maxDb: -120, allZero: true, tried: 0, f0s: [], dipMin: 1, adoptMin: 1 }; }
 
   function frame() {
     if (!running || !analyser) return;
@@ -267,7 +282,7 @@ function percentile(a, p) {
       const r = yin(buf, ctx.sampleRate, P);
       f0 = r.f0;
       if (r.dip < w.dipMin) w.dipMin = r.dip;
-      if (f0 != null) w.f0s.push(f0);
+      if (f0 != null) { w.f0s.push(f0); if (r.adopted < w.adoptMin) w.adoptMin = r.adopted; }
     }
     if (!invalid) { dbHist.push(db); if (dbHist.length > 400) dbHist.shift(); }
     $('db').textContent = fmt(db, 0);
@@ -290,7 +305,10 @@ function percentile(a, p) {
       state = w.maxDb > thr ? '発声あり' : '発声なし';
       const m = median(w.f0s);
       line = '[' + state + '] 音量最大=' + fmt(w.maxDb, 0) + 'dBFS 境目=' + fmt(thr, 0) +
-        ' F0中央=' + (m != null ? fmt(m, 0) + 'Hz' : '—') + ' (取得 ' + w.f0s.length + '/' + w.tried + ' 谷最小=' + (w.tried ? fmt(w.dipMin, 2) : '—') + ') 経路=' + pathText();
+        ' F0中央=' + (m != null ? fmt(m, 0) + 'Hz' : '—') + ' (取得 ' + w.f0s.length + '/' + w.tried +
+        (w.tried ? '=' + Math.round(100 * w.f0s.length / w.tried) + '%' : '') +
+        ' 谷最小(探索全体)=' + (w.tried ? fmt(w.dipMin, 3) : '—') +
+        ' 採用した谷=' + (w.f0s.length ? fmt(w.adoptMin, 3) : '—') + ') 経路=' + pathText();
     }
     $('st').textContent = state;
     events.push(ts() + ': ' + line);
